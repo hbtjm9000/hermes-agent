@@ -17,7 +17,7 @@ from typing import Any, Dict, List
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-from agent.usage_pricing import estimate_usage_cost, normalize_usage
+from agent.usage_pricing import actual_cost_from_usage, estimate_usage_cost, normalize_usage
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -218,6 +218,16 @@ def record_response_usage(
         _agg_cost_model, aggregator_usage, provider=_agg_cost_provider,
         base_url=_agg_cost_base_url, api_key=getattr(agent, "api_key", ""),
     )
+    # A provider that reports the real charge inline (OpenRouter's usage.cost) is authoritative
+    # and needs no follow-up call, so it supersedes the estimate. Skipped for subscription
+    # routes, where "included" is the correct answer and a provider-reported figure would
+    # misrepresent a route the user is not billed per token for.
+    actual_result = (
+        actual_cost_from_usage(getattr(response, "usage", None))
+        if cost_result.status != "included" else None
+    )
+    if actual_result is not None:
+        cost_result = actual_result
     # Cost delta = aggregator + MoA advisor cost (already priced per-advisor at each
     # advisor's own model rate), so state.db's estimated_cost_usd matches the folded
     # token counts.
@@ -254,6 +264,11 @@ def record_response_usage(
                 cache_write_tokens=canonical_usage.cache_write_tokens,
                 reasoning_tokens=canonical_usage.reasoning_tokens,
                 estimated_cost_usd=_cost_delta,
+                actual_cost_usd=(
+                    float(actual_result.amount_usd)
+                    if actual_result is not None and actual_result.amount_usd is not None
+                    else None
+                ),
                 cost_status=cost_result.status,
                 cost_source=cost_result.source,
                 billing_provider=agent.provider,

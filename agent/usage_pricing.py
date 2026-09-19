@@ -672,6 +672,38 @@ def estimate_usage_cost(
     )
 
 
+def actual_cost_from_usage(response_usage: Any) -> Optional[CostResult]:
+    """Return an ``status="actual"`` result when the provider reported the true cost inline.
+
+    OpenRouter returns ``usage.cost`` — the authoritative USD charge for the request — on
+    every completion, streaming and non-streaming. That is a billed figure, not an estimate,
+    and it needs no follow-up API call, so it supersedes ``estimate_usage_cost`` whenever it
+    is present. This is the reconciliation the OpenRouter estimate note refers to.
+
+    Returns None when the field is absent, unparseable or negative, so callers keep the
+    estimate. Never raises: accounting must not break a turn.
+
+    See https://openrouter.ai/docs/cookbook/administration/usage-accounting
+    """
+    try:
+        if response_usage is None:
+            return None
+        raw = (response_usage.get("cost") if isinstance(response_usage, dict)
+               else getattr(response_usage, "cost", None))
+        amount = _to_decimal(raw)
+        if amount is None or amount < _ZERO:
+            return None
+        return CostResult(
+            amount_usd=amount, status="actual", source="provider_generation_api",
+            label=format_cost_label(amount), fetched_at=_UTC_NOW(),
+            pricing_version="provider-usage-accounting",
+            notes=("Provider reported the actual charge for this request.",),
+        )
+    except Exception:  # pragma: no cover - accounting must never raise
+        logger.debug("Actual-cost extraction failed", exc_info=True)
+        return None
+
+
 def has_known_pricing(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None,

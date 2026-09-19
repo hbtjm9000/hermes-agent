@@ -64,7 +64,7 @@ def record_aux_usage(
         if raw_usage is None:
             return
 
-        from agent.usage_pricing import estimate_usage_cost, normalize_usage
+        from agent.usage_pricing import actual_cost_from_usage, estimate_usage_cost, normalize_usage
 
         usage = normalize_usage(raw_usage, provider=provider)
         if not (
@@ -75,10 +75,17 @@ def record_aux_usage(
             return
         model = str(getattr(response, "model", "") or "") or "unknown"
         estimated_cost = None
+        actual_cost = None
         try:
             cost = estimate_usage_cost(model, usage, provider=provider, base_url=base_url)
             if cost.amount_usd is not None:
                 estimated_cost = float(cost.amount_usd)
+            if cost.status != "included":
+                actual = actual_cost_from_usage(raw_usage)
+                if actual is not None and actual.amount_usd is not None:
+                    # Provider-reported truth wins over the estimate.
+                    actual_cost = float(actual.amount_usd)
+                    estimated_cost = actual_cost
         except Exception:
             logger.debug("Aux usage cost estimation failed", exc_info=True)
         session_db.record_auxiliary_usage(
@@ -86,6 +93,7 @@ def record_aux_usage(
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
             reasoning_tokens=usage.reasoning_tokens, estimated_cost_usd=estimated_cost,
+            actual_cost_usd=actual_cost,
         )
     except Exception:
         logger.debug("Aux usage recording failed (non-fatal)", exc_info=True)
