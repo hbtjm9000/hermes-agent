@@ -419,6 +419,45 @@ def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+def _openrouter_catalogue_lookup(route: BillingRoute) -> Optional[PricingEntry]:
+    """Estimate a non-OpenRouter route's pricing from OpenRouter's model catalogue.
+
+    Deliberately an *estimate*, and deliberately tried before inferring a price from the
+    route's own endpoint. OpenRouter's catalogue is one consistent schema in per-token units,
+    so it cannot produce the shape/unit errors that endpoint inference can — and for the
+    commonly-routed models the two agree, because both reflect the provider's own rate.
+
+    Matching is by exact id first, then by bare model name after any vendor prefix, so a
+    direct route such as ``gemini-3.7-flash`` resolves against a catalogue key of
+    ``google/gemini-3.7-flash``. Returns None when the model is not in the catalogue — a
+    miss is expected for local, preview and direct-only models, and is not an error.
+    """
+    metadata = fetch_model_metadata()
+    if not metadata:
+        return None
+    lowered = {str(key).lower(): key for key in metadata}
+    bare = route.model.split("/")[-1].strip().lower()
+    candidates = [c for c in (route.model.strip().lower(), bare) if c]
+    match: Optional[str] = None
+    for candidate in candidates:
+        if candidate in lowered:
+            match = lowered[candidate]
+            break
+        for key_lower, key in lowered.items():
+            if key_lower.endswith("/" + candidate):
+                match = key
+                break
+        if match:
+            break
+    if match is None:
+        return None
+    return _pricing_entry_from_metadata(
+        metadata, match,
+        source_url="https://openrouter.ai/docs/api/api-reference/models/get-models",
+        pricing_version="openrouter-models-api-estimate",
+    )
+
+
 def _pricing_entry_from_metadata(
     metadata: Dict[str, Dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
 ) -> Optional[PricingEntry]:
@@ -476,6 +515,12 @@ def get_pricing_entry(
     bundled_entry = _lookup_official_docs_pricing(route)
     if bundled_entry:
         return bundled_entry
+    # Ahead of endpoint inference on purpose: the catalogue is a single consistent schema,
+    # whereas inference reads whatever shape the endpoint happens to publish and has
+    # mispriced routes by 1e6 (see _MAX_PLAUSIBLE_COST_PER_MILLION).
+    catalogue_entry = _openrouter_catalogue_lookup(route)
+    if catalogue_entry:
+        return catalogue_entry
     if route.base_url:
         entry = _pricing_entry_from_metadata(
             fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
