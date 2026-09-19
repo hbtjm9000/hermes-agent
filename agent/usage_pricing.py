@@ -14,6 +14,14 @@ logger = logging.getLogger(__name__)
 
 _ZERO = Decimal("0")
 _ONE_MILLION = Decimal("1000000")
+
+# Sanity ceiling for a per-million-token rate. No production model is priced anywhere near
+# this; the most expensive sit two orders of magnitude below it. A rate above the ceiling is
+# a unit or schema error, not a price. Endpoints that publish pricing in a different shape
+# from what this module expects (nested provider arrays, or per-million rather than per-token
+# values) produced rates inflated by exactly 1e6 — Hugging Face's router reported $74,249/M
+# for a model whose real rate is $0.07/M. An unknown cost is honest; a 1e6-inflated one is not.
+_MAX_PLAUSIBLE_COST_PER_MILLION = Decimal("10000")
 _NOUS_DEFAULT_BASE_URL = "https://inference-api.nousresearch.com/v1"
 
 # Below $0.01, render at 4 dp so cheap-model costs never display as $0.00.
@@ -430,10 +438,26 @@ def _pricing_entry_from_metadata(
     request = _to_decimal(pricing.get("request"))
     if prompt is None and completion is None and request is None:
         return None
+    cache_read = per_million("cache_read", "cached_prompt", "input_cache_read")
+    cache_write = per_million("cache_write", "cache_creation", "input_cache_write")
+    implausible = [
+        rate for rate in (prompt, completion, cache_read, cache_write)
+        if rate is not None and rate > _MAX_PLAUSIBLE_COST_PER_MILLION
+    ]
+    if implausible:
+        # Reject rather than record: an unknown cost is honest, a 1e6-inflated one is not.
+        # Returning None lets the caller fall through to a source that may be correct.
+        logger.warning(
+            "Rejecting implausible pricing for %s from %s: %s per million tokens exceeds the "
+            "%s ceiling, which almost always means the endpoint publishes pricing in a "
+            "different unit or shape. Treating the route as unknown.",
+            model_id, source_url, implausible[0], _MAX_PLAUSIBLE_COST_PER_MILLION,
+        )
+        return None
     return PricingEntry(
         input_cost_per_million=prompt, output_cost_per_million=completion,
-        cache_read_cost_per_million=per_million("cache_read", "cached_prompt", "input_cache_read"),
-        cache_write_cost_per_million=per_million("cache_write", "cache_creation", "input_cache_write"),
+        cache_read_cost_per_million=cache_read,
+        cache_write_cost_per_million=cache_write,
         request_cost=request, source="provider_models_api", source_url=source_url,
         pricing_version=pricing_version, fetched_at=_UTC_NOW(),
     )
